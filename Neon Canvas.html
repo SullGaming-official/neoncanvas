@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<link rel="icon" type="image/png" href="Neon-Canvas-Icon.png">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Neon Canvas (P2P)</title>
+<style>
+:root{--bg:#000;--panel:#0a0a0f;--line:#23232e;--text:#e8e8f0;--muted:#8a8a9a;color-scheme:dark}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden}
+#app{display:flex;height:100%}
+#stage{flex:1;min-width:0;display:flex;align-items:center;justify-content:center;padding:10px}
+#wrap{position:relative;border:1px solid var(--line);box-shadow:0 0 30px rgba(0,255,255,.07);touch-action:none}
+canvas{display:block;width:100%;height:100%;background:#000;cursor:crosshair;touch-action:none}
+#cursors{position:absolute;inset:0;pointer-events:none}
+.cur{position:absolute;left:0;top:0;transition:transform .06s linear;will-change:transform}
+.cur svg{display:block;filter:drop-shadow(0 0 4px currentColor)}
+.cur span{position:absolute;left:2px;top:-22px;font-size:11px;font-weight:600;padding:1px 6px;border-radius:8px;background:rgba(0,0,0,.75);white-space:nowrap;border:1px solid currentColor}
+#side{width:84px;padding:12px 8px;background:var(--panel);border-left:1px solid var(--line);display:flex;flex-direction:column;align-items:center;gap:10px;overflow-y:auto}
+.sw{width:38px;height:38px;border-radius:50%;border:2px solid transparent;cursor:pointer;padding:0;flex:none}
+.sw.on{border-color:#fff;transform:scale(1.12)}
+.tool{width:62px;padding:8px 0;font-size:12px;font-weight:700;color:var(--text);background:#000;border:2px solid var(--line);border-radius:8px;cursor:pointer;flex:none}
+.tool.on{border-color:#fff;box-shadow:0 0 12px #fff}
+#clear{border-color:#ff3131;color:#ff3131}
+#clear:hover{box-shadow:0 0 12px #ff3131}
+#size{width:60px;writing-mode:vertical-lr;direction:rtl;height:90px;accent-color:#0ff;flex:none}
+#count{font-size:11px;color:var(--muted);text-align:center;margin-top:auto}
+#me{font-size:11px;text-align:center;word-break:break-word}
+#modal{position:fixed;inset:0;background:rgba(0,0,0,.94);display:flex;align-items:center;justify-content:center;z-index:10;padding:20px}
+#box{width:min(360px,100%);text-align:center}
+#box h1{margin:0 0 6px;font-size:34px;letter-spacing:2px;color:#0ff;text-shadow:0 0 12px #0ff,0 0 28px #f0f}
+#box p{color:var(--muted);margin:0 0 18px;font-size:14px}
+#box input{width:100%;padding:12px 14px;font-size:16px;background:#000;color:#fff;border:2px solid #0ff;border-radius:10px;outline:none;box-shadow:0 0 14px rgba(0,255,255,.4);text-align:center}
+#box button{margin-top:14px;width:100%;padding:12px;font-size:16px;font-weight:700;color:#000;background:#f0f;border:0;border-radius:10px;cursor:pointer;box-shadow:0 0 18px #f0f}
+#status{position:fixed;left:12px;bottom:10px;max-width:calc(100% - 120px);font-size:12px;color:var(--muted)}
+#status.bad{color:#ff9100}
+#banner{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.6);color:#0ff;font-size:22px;font-weight:700;text-shadow:0 0 12px #0ff;pointer-events:none;z-index:2;text-align:center;padding:20px}
+#retry{position:fixed;left:12px;bottom:36px;width:auto;padding:6px 14px;display:none;border-color:#ff9100;color:#ff9100}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage"><div id="wrap"><canvas id="cv" width="1600" height="900"></canvas><div id="banner">Connecting…<br>drawing is paused</div><div id="cursors"></div></div></div>
+  <div id="side">
+    <div id="me"></div>
+    <div id="swatches" style="display:flex;flex-direction:column;gap:10px"></div>
+    <button class="tool" id="eraser" title="Eraser">Eraser</button>
+    <button class="tool" id="clear" title="Clear the canvas for everyone">Clear</button>
+    <input id="size" type="range" min="2" max="24" value="6" title="Brush size">
+    <div id="count"></div>
+  </div>
+</div>
+<div id="status"></div>
+<button class="tool" id="retry">Retry connection</button>
+<div id="modal"><div id="box">
+  <h1>NEON CANVAS</h1>
+  <p>One shared black canvas. Everyone draws together, peer to peer.</p>
+  <input id="name" maxlength="16" placeholder="Choose a username" autocomplete="off">
+  <button id="go">Enter</button>
+</div></div>
+
+<script>
+(function(){
+var COLORS=["#00ffff","#ff00ff","#39ff14","#ffff00","#ff3131","#ff9100","#00aaff","#b026ff","#ff69b4","#ffffff"];
+var W=1600,H=900;
+var cv=document.getElementById("cv"),ctx=cv.getContext("2d");
+var wrap=document.getElementById("wrap"),curLayer=document.getElementById("cursors"),stEl=document.getElementById("status");
+var color=COLORS[0],size=6,myName="",erasing=false;
+// Everyone who opens the same URL (or the same #roomname) joins the same canvas.
+var LOBBY="neoncanvas-"+(((location.hash||"").slice(1).toLowerCase().replace(/[^a-z0-9]/g,"").slice(0,24))||"main");
+var MAX=16,peer=null,myId=null,mySlot=-1,conns={},pend={},scanT=null,scanning=false,gotHist=false;
+var mode="connecting",offReason="",softT=null,gen=0,failT=null,retryT=null,rescanT=null,histT=null;
+var strokes={},order=[],curEls={};
+
+function rid(){return Math.random().toString(36).slice(2,10)+Date.now().toString(36)}
+function okStroke(c){return c==="erase"||okColor(c)}
+function okColor(c){return typeof c==="string"&&/^#[0-9a-f]{6}$/i.test(c)}
+function num(n,a,b){return typeof n==="number"&&isFinite(n)&&n>=a&&n<=b}
+function status(t,bad){stEl.textContent=t;stEl.className=bad?"bad":""}
+
+function fit(){
+  var st=document.getElementById("stage"),aw=st.clientWidth-20,ah=st.clientHeight-20,s=Math.min(aw/W,ah/H);
+  if(s<=0)return;wrap.style.width=Math.floor(W*s)+"px";wrap.style.height=Math.floor(H*s)+"px";
+}
+window.addEventListener("resize",fit);fit();
+
+// ---------- drawing
+function drawPoly(p,c,w){
+  if(!p||p.length<2||!okStroke(c)||!num(w,1,40))return;
+  ctx.save();ctx.lineCap="round";ctx.lineJoin="round";ctx.lineWidth=w;
+  if(c==="erase"){ctx.globalCompositeOperation="destination-out";ctx.strokeStyle="#000"}
+  else{ctx.strokeStyle=c;ctx.shadowColor=c;ctx.shadowBlur=w*2+8}
+  ctx.beginPath();ctx.moveTo(p[0],p[1]);
+  if(p.length===2)ctx.lineTo(p[0]+0.01,p[1]);
+  for(var i=2;i<p.length-1;i+=2)ctx.lineTo(p[i],p[i+1]);
+  ctx.stroke();ctx.restore();
+}
+function cleanPts(p){
+  if(!Array.isArray(p)||p.length<2||p.length>20000)return null;
+  for(var i=0;i<p.length;i++){if(!num(p[i],-50,W+50))return null}
+  return p;
+}
+function remember(id,c,w,p){
+  strokes[id]={id:id,c:c,w:w,p:p};order.push(id);
+  if(order.length>1500){delete strokes[order.shift()]}
+}
+
+// ---------- remember the canvas in this browser (used when nobody else is online)
+var saveT=null,KEY="neon-canvas-"+LOBBY;
+function saveSoon(){
+  clearTimeout(saveT);
+  saveT=setTimeout(function(){
+    try{var j=JSON.stringify(order.map(function(id){return strokes[id]}).filter(Boolean));if(j.length<4000000)localStorage.setItem(KEY,j)}catch(e){}
+  },1500);
+}
+function loadLocal(){
+  if(order.length)return false;
+  try{
+    var list=JSON.parse(localStorage.getItem(KEY)||"[]");
+    if(!Array.isArray(list)||!list.length)return false;
+    list.slice(0,1500).forEach(function(s){
+      if(!s||typeof s.id!=="string"||strokes[s.id])return;
+      var p=cleanPts(s.p);if(!p||!okStroke(s.c)||!num(s.w,1,40))return;
+      remember(s.id,s.c,s.w,p);drawPoly(p,s.c,s.w);
+    });
+    return order.length>0;
+  }catch(e){return false}
+}
+function requestHist(){
+  if(gotHist)return;
+  for(var k in conns){var c=conns[k];if(c&&c.open){try{c.send({t:"need"})}catch(e){}return}}
+}
+
+// ---------- palette
+var sw=document.getElementById("swatches");
+COLORS.forEach(function(c,i){
+  var b=document.createElement("button");b.className="sw"+(i===0?" on":"");
+  b.style.background=c;b.style.boxShadow="0 0 12px "+c+",0 0 24px "+c;b.setAttribute("aria-label","Color "+c);
+  b.onclick=function(){color=c;erasing=false;document.getElementById("eraser").classList.remove("on");[].forEach.call(sw.children,function(x){x.classList.remove("on")});b.classList.add("on");document.getElementById("me").style.color=c;sendCursor()};
+  sw.appendChild(b);
+});
+document.getElementById("size").oninput=function(e){size=+e.target.value};
+
+// ---------- networking helpers
+function bcast(m){Object.keys(conns).forEach(function(k){var c=conns[k];if(c&&c.open){try{c.send(m)}catch(e){}}})}
+function openCount(){var n=0;Object.keys(conns).forEach(function(k){if(conns[k]&&conns[k].open)n++});return n}
+function updStatus(){
+  var n=openCount();
+  if(mode==="connecting"){status("Connecting\u2026");document.getElementById("count").textContent="";return}
+  if(mode==="offline"){status("Offline mode"+(offReason?" ("+offReason+")":"")+": drawing alone on this device. Retrying\u2026",true);document.getElementById("count").textContent="offline";return}
+  document.getElementById("count").textContent=(n+1)+" online";
+  if(!peer)return;
+  status(n?(gotHist?"Peer-to-peer: connected to "+n+" player"+(n>1?"s":""):"Loading the canvas from other players\u2026"):"Connected. Waiting for other players (share this page's link)");
+}
+function setMode(m){
+  mode=m;
+  document.getElementById("banner").style.display=m==="connecting"?"flex":"none";
+  document.getElementById("retry").style.display=m==="offline"?"block":"none";
+  cv.style.cursor=m==="connecting"?"not-allowed":"crosshair";
+  updStatus();
+}
+function goOnline(){
+  if(mode==="online")return;
+  clearTimeout(failT);clearTimeout(retryT);
+  var was=mode;setMode("online");
+  // share anything drawn while offline, or load the saved canvas if we are the first one here
+  if(was==="offline"&&order.length)Object.keys(conns).forEach(function(k){if(conns[k].open)sendHist(conns[k])});
+  if(openCount()===0&&!order.length&&loadLocal())status("You're the first one here. Loaded your last saved canvas.");
+}
+function checkOnline(){if(mode!=="online"&&peer&&myId&&gotHist&&openCount()>0)goOnline()}
+function checkScanDone(){if(scanning&&Object.keys(pend).length===0)finishScan()}
+function finishScan(){
+  if(!scanning)return;scanning=false;clearTimeout(scanT);
+  Object.keys(pend).forEach(function(id){if(conns[id]&&!conns[id].open)dropConn(id);delete pend[id]});
+  if(mode==="online")return;
+  if(openCount()===0)goOnline();                 // nobody else here: we are first
+  else if(gotHist)goOnline();                    // linked and canvas loaded
+  else setTimeout(function(){if(mode!=="online"&&peer)goOnline()},3000); // linked; canvas still on its way
+}
+function goOffline(reason){
+  clearTimeout(failT);clearTimeout(softT);
+  if(typeof reason==="string")offReason=reason;
+  if(mode==="online")return;
+  var first=mode!=="offline";
+  setMode("offline");
+  if(first)loadLocal();
+  clearTimeout(retryT);retryT=setTimeout(restart,20000);
+}
+function restart(){
+  gen++;clearTimeout(retryT);clearTimeout(failT);clearTimeout(softT);clearTimeout(scanT);clearInterval(rescanT);clearInterval(histT);scanning=false;pend={};
+  Object.keys(conns).forEach(function(k){try{conns[k].close()}catch(e){}removeCursor(k)});conns={};
+  try{if(peer)peer.destroy()}catch(e){}
+  peer=null;myId=null;mySlot=-1;gotHist=false;
+  start();
+}
+function sendHist(c){
+  var chunk=[],n=0;
+  order.forEach(function(id){
+    var s=strokes[id];if(!s)return;
+    chunk.push(s);n+=s.p.length;
+    if(n>6000){c.send({t:"hist",list:chunk,more:true});chunk=[];n=0}
+  });
+  c.send({t:"hist",list:chunk});
+}
+var myX=null,myY=null,presT=0;
+function sendCursor(){bcast({t:"c",name:myName,color:color,x:myX,y:myY})}
+function movePresence(e){
+  var r=cv.getBoundingClientRect();
+  myX=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width));
+  myY=Math.max(0,Math.min(1,(e.clientY-r.top)/r.height));
+  var n=Date.now();if(n-presT>30){presT=n;sendCursor()}
+}
+
+// ---------- eraser and clear
+function clearAll(){ctx.clearRect(0,0,W,H);strokes={};order=[];saveSoon()}
+document.getElementById("eraser").onclick=function(){
+  erasing=!erasing;this.classList.toggle("on",erasing);
+  if(erasing)[].forEach.call(sw.children,function(x){x.classList.remove("on")});
+  else{var i=COLORS.indexOf(color);if(sw.children[i])sw.children[i].classList.add("on")}
+};
+document.getElementById("clear").onclick=function(){
+  if(mode==="connecting"||!confirm(mode==="offline"?"Clear your canvas?":"Clear the canvas for everyone?"))return;
+  clearAll();bcast({t:"clear"});
+};
+
+// ---------- local pointer
+var drawing=false,cur=null,buf=[],flushT=null;
+function pos(e){var r=cv.getBoundingClientRect();return [Math.round((e.clientX-r.left)/r.width*W),Math.round((e.clientY-r.top)/r.height*H)]}
+function flush(){
+  if(!cur||buf.length<2)return;
+  var p=buf;buf=[p[p.length-2],p[p.length-1]];
+  bcast({t:"s",id:cur.id,c:cur.c,w:cur.w,p:p});
+}
+cv.addEventListener("pointerdown",function(e){
+  if(!myName||mode==="connecting")return;
+  cv.setPointerCapture(e.pointerId);drawing=true;
+  var p=pos(e);cur={id:rid(),c:erasing?"erase":color,w:erasing?Math.min(40,size*1.5+6):size,p:[p[0],p[1]]};
+  remember(cur.id,cur.c,cur.w,cur.p);
+  buf=[p[0],p[1]];drawPoly(cur.p,cur.c,cur.w);
+  flushT=setInterval(flush,50);movePresence(e);e.preventDefault();
+});
+cv.addEventListener("pointermove",function(e){
+  movePresence(e);
+  if(!drawing)return;
+  var p=pos(e),n=cur.p.length;
+  if(p[0]===cur.p[n-2]&&p[1]===cur.p[n-1])return;
+  drawPoly([cur.p[n-2],cur.p[n-1],p[0],p[1]],cur.c,cur.w);
+  cur.p.push(p[0],p[1]);buf.push(p[0],p[1]);
+});
+function end(){
+  if(!drawing)return;drawing=false;clearInterval(flushT);
+  if(cur.p.length===2)buf=[cur.p[0],cur.p[1],cur.p[0]+0.01,cur.p[1]];
+  flush();cur=null;buf=[];saveSoon();
+}
+cv.addEventListener("pointerup",end);
+cv.addEventListener("pointercancel",end);
+cv.addEventListener("pointerleave",function(){myX=null;myY=null;sendCursor()});
+
+// ---------- cursors (username shown above the pointer)
+var ptr='<svg width="20" height="22" viewBox="0 0 20 22"><path d="M2 1 L2 17 L6.5 13 L9.5 20 L12.5 18.7 L9.6 12 L15.5 12 Z" fill="currentColor" stroke="#000" stroke-width="1.2" stroke-linejoin="round"/></svg>';
+function showCursor(id,p){
+  var el=curEls[id];
+  if(!el){el=document.createElement("div");el.className="cur";el.innerHTML=ptr+"<span></span>";curLayer.appendChild(el);curEls[id]=el}
+  el.style.color=okColor(p.color)?p.color:"#ffffff";
+  el.lastChild.textContent=(typeof p.name==="string"&&p.name?p.name:"Guest").slice(0,16);
+  if(num(p.x,0,1)&&num(p.y,0,1)){
+    el.style.display="";
+    el.style.transform="translate("+(p.x*curLayer.clientWidth)+"px,"+(p.y*curLayer.clientHeight)+"px)";
+  }else el.style.display="none";
+}
+function removeCursor(id){if(curEls[id]){curEls[id].remove();delete curEls[id]}}
+
+// ---------- incoming data
+function onData(c,d){
+  if(!d||typeof d!=="object")return;
+  if(d.t==="c"||d.t==="hi"){showCursor(c.peer,d);}
+  else if(d.t==="s"){
+    if(typeof d.id!=="string"||d.id.length>40||!okStroke(d.c)||!num(d.w,1,40))return;
+    var pts=cleanPts(d.p);if(!pts)return;
+    var st=strokes[d.id];
+    if(!st){remember(d.id,d.c,d.w,pts.slice())}
+    else if(st.p.length<20000){st.p=st.p.concat(pts.slice(2))}
+    drawPoly(pts,d.c,d.w);saveSoon();
+  }else if(d.t==="clear"){clearAll()}
+  else if(d.t==="need"){sendHist(c)
+  }else if(d.t==="hist"&&Array.isArray(d.list)){
+    if(!d.more){gotHist=true;checkOnline();updStatus()}
+    d.list.slice(0,200).forEach(function(s){
+      if(!s||typeof s.id!=="string"||strokes[s.id])return;
+      var p=cleanPts(s.p);if(!p||!okStroke(s.c)||!num(s.w,1,40))return;
+      remember(s.id,s.c,s.w,p);drawPoly(p,s.c,s.w);
+    });
+    saveSoon();
+  }
+}
+
+// ---------- mesh: every player connects directly to every other player
+function wire(c,out){
+  c._init=out?myId:c.peer;c._t=Date.now();
+  var ex=conns[c.peer];
+  if(ex&&ex!==c){
+    // two simultaneous connections between the same pair: keep the one started by the lower id (both sides agree)
+    if(c._init<ex._init){conns[c.peer]=c;try{ex.close()}catch(e){}}
+    else{try{c.close()}catch(e){}return}
+  }else conns[c.peer]=c;
+  c.on("open",function(){
+    c.send({t:"hi",name:myName,color:color,x:myX,y:myY});
+    if(!gotHist)c.send({t:"need"});
+    delete pend[c.peer];updStatus();checkScanDone();
+  });
+  c.on("data",function(d){onData(c,d)});
+  function gone(){if(conns[c.peer]===c){delete conns[c.peer];removeCursor(c.peer)}updStatus()}
+  c.on("close",gone);c.on("error",gone);
+}
+function connectTo(id){
+  if(!peer||conns[id]||id===myId)return;
+  wire(peer.connect(id,{reliable:true}),true);
+}
+
+// ---------- discovery: every player takes a numbered slot (room-0, room-1, ...) and dials all the other slots,
+// so nobody has to wait for a directory. Empty slots answer "unavailable" instantly.
+function dropConn(id){
+  var c=conns[id];delete conns[id];delete pend[id];
+  if(c){try{c.close()}catch(e){}}
+}
+function scan(first){
+  for(var j=0;j<MAX;j++){
+    if(j===mySlot)continue;
+    var id=LOBBY+"-"+j;
+    var old=conns[id];
+    // an attempt that never opened is stale: clear it so the slot can be dialled again
+    if(old&&!old.open&&Date.now()-(old._t||0)>8000){dropConn(id);old=null}
+    if(old)continue;
+    if(first)pend[id]=true;
+    connectTo(id);
+  }
+}
+var PEER_URLS=["https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js","https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js","https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"];
+function loadPeerJS(cb){
+  if(typeof Peer!=="undefined"){cb(true);return}
+  var i=0;
+  (function next(){
+    if(i>=PEER_URLS.length){cb(false);return}
+    var sc=document.createElement("script");sc.src=PEER_URLS[i++];
+    sc.onload=function(){typeof Peer!=="undefined"?cb(true):next()};
+    sc.onerror=function(){sc.remove();next()};
+    document.head.appendChild(sc);
+  })();
+}
+var FATAL=["network","server-error","socket-error","socket-closed","browser-incompatible","ssl-unavailable","invalid-id","invalid-key"];
+function onPeerError(e,my){
+  console.warn("PeerJS error:",e&&e.type,e);
+  if(e.type==="peer-unavailable"){
+    // that slot is empty
+    Object.keys(conns).forEach(function(id){if(e.message&&e.message.slice(-id.length)===id&&!conns[id].open)dropConn(id)});
+    Object.keys(pend).forEach(function(id){if(e.message&&e.message.slice(-id.length)===id)delete pend[id]});
+    checkScanDone();return;
+  }
+  if(FATAL.indexOf(e.type)<0)return;
+  if(mode!=="online"){goOffline("PeerJS error: "+e.type);return}
+  status("Network problem: "+e.type+" (a firewall may be blocking peer-to-peer)",true);
+}
+function claimSlot(my,k,tries){
+  if(my!==gen)return;
+  if(tries>=MAX){goOffline("this room is full");return}
+  var p=new Peer(LOBBY+"-"+k),done=false;
+  p.on("open",function(id){
+    if(my!==gen){try{p.destroy()}catch(e){}return}
+    done=true;peer=p;myId=id;mySlot=k;clearTimeout(failT);
+    p.on("connection",function(c){wire(c,false)});
+    scanning=true;scan(true);
+    scanT=setTimeout(finishScan,6000);          // slow or dead slots never hold us up longer than this
+    histT=setInterval(requestHist,3000);
+    rescanT=setInterval(function(){scan(false)},10000);
+    checkScanDone();updStatus();
+  });
+  p.on("disconnected",function(){try{p.reconnect()}catch(e){}});
+  p.on("error",function(e){
+    if(!done&&e.type==="unavailable-id"){done=true;try{p.destroy()}catch(x){}claimSlot(my,(k+1)%MAX,tries+1);return}
+    onPeerError(e,my);
+  });
+}
+function start(){
+  var my=++gen;
+  // offline only if we cannot even reach the PeerJS connection service
+  failT=setTimeout(function(){goOffline("couldn't reach the PeerJS connection service")},25000);
+  loadPeerJS(function(ok){
+    if(my!==gen)return;
+    if(!ok){goOffline("couldn't load the PeerJS library: blocked by the network, an ad blocker, or a sandbox");return}
+    claimSlot(my,0,0);
+  });
+}
+document.getElementById("retry").onclick=function(){restart()};
+
+// ---------- username
+var nameIn=document.getElementById("name");
+try{var saved=localStorage.getItem("neon-name");if(saved)nameIn.value=saved}catch(e){}
+function enter(){
+  var n=nameIn.value.replace(/[^\w \-.]/g,"").trim().slice(0,16);
+  if(!n){nameIn.focus();return}
+  myName=n;try{localStorage.setItem("neon-name",n)}catch(e){}
+  document.getElementById("modal").style.display="none";
+  var me=document.getElementById("me");me.textContent=n;me.style.color=color;
+  setMode("connecting");
+  start();
+}
+document.getElementById("go").onclick=enter;
+nameIn.addEventListener("keydown",function(e){if(e.key==="Enter")enter()});
+nameIn.focus();
+})();
+</script>
+</body>
+</html>
